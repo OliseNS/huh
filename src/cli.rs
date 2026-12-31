@@ -24,6 +24,7 @@ COMMANDS
   --logout                      remove the saved key
   --config                      show configuration
   --models                      list models, or pick your default model
+  --clear                       clear the saved conversation
   -l, --last                    show the last answer again
   -u, --update                  update to the latest release from GitHub
   -V, --version
@@ -31,7 +32,7 @@ COMMANDS
 
 Options come before the question.
 Default model: {DEFAULT_MODEL}
-Env: OPENROUTER_API_KEY, HUH_MODEL, NO_COLOR
+Env: OPENROUTER_API_KEY, HUH_MODEL, HUH_SEARCH, NO_COLOR
 "
     )
 }
@@ -264,6 +265,7 @@ mod tests {
             "--logout",
             "--config",
             "--models",
+            "--clear",
             "-l",
             "--last",
             "-u",

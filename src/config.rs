@@ -86,8 +86,24 @@ pub(crate) fn resolved_model(config: &Config, option: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
+pub(crate) fn env_search() -> Option<SearchMode> {
+    env_value("HUH_SEARCH").and_then(|value| parse_search_mode(&value))
+}
+
+pub(crate) fn parse_search_mode(value: &str) -> Option<SearchMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(SearchMode::Auto),
+        "on" => Some(SearchMode::On),
+        "off" => Some(SearchMode::Off),
+        _ => None,
+    }
+}
+
 pub(crate) fn resolved_search(config: &Config, option: Option<SearchMode>) -> SearchMode {
-    option.or_else(|| config.search()).unwrap_or_default()
+    option
+        .or_else(env_search)
+        .or_else(|| config.search())
+        .unwrap_or_default()
 }
 
 pub(crate) fn set_default_model(model: &str) -> Result<PathBuf, String> {
@@ -163,6 +179,15 @@ mod tests {
         let serialized = serde_json::to_string(&config).unwrap();
         assert!(!serialized.contains("why_model"));
         assert!(!serialized.contains("sound"));
+    }
+
+    #[test]
+    fn parses_search_mode_values() {
+        assert_eq!(parse_search_mode("auto"), Some(SearchMode::Auto));
+        assert_eq!(parse_search_mode(" ON "), Some(SearchMode::On));
+        assert_eq!(parse_search_mode("off"), Some(SearchMode::Off));
+        assert_eq!(parse_search_mode("sometimes"), None);
+        assert_eq!(parse_search_mode(""), None);
     }
 
     #[test]

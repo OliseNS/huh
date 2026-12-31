@@ -66,6 +66,11 @@ fn dispatch() -> Result<ExitCode, String> {
                 update::run()?;
                 return Ok(ExitCode::SUCCESS);
             }
+            "--clear" => {
+                cli::no_extra_args(rest, "--clear")?;
+                clear_saved_session()?;
+                return Ok(ExitCode::SUCCESS);
+            }
             "-l" | "--last" => {
                 cli::no_extra_args(rest, "--last")?;
                 show_last_answer()?;
@@ -86,6 +91,15 @@ fn dispatch() -> Result<ExitCode, String> {
 
     run_request(options, prompt, model_override)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn clear_saved_session() -> Result<(), String> {
+    if session::clear_session()? {
+        println!("Cleared saved session");
+    } else {
+        println!("No saved session to clear");
+    }
+    Ok(())
 }
 
 fn show_last_answer() -> Result<(), String> {

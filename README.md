@@ -81,7 +81,7 @@ The config lives at `${XDG_CONFIG_HOME:-$HOME/.config}/huh/config.json`. It can 
 }
 ```
 
-`search` accepts `auto`, `on`, or `off`. The `-m`, `-s`, and `-ns` flags override these values for one request. `HUH_MODEL` overrides the model for the current shell.
+`search` accepts `auto`, `on`, or `off`. The `-m`, `-s`, and `-ns` flags override these values for one request. `HUH_MODEL` overrides the model for the current shell, and `HUH_SEARCH` (`auto`, `on`, or `off`) overrides the saved search mode for the current shell; an invalid value is ignored.
 
 ## Ask a question
 
@@ -151,6 +151,8 @@ huh explain Rust ownership
 huh -c now show a small example
 ```
 
+`huh --clear` deletes the saved session.
+
 The session lives at `${XDG_STATE_HOME:-$HOME/.local/state}/huh/session.json`. History keeps up to 10 question-and-answer pairs (20 messages) and about 80,000 characters. The first pair is kept as the starting context; the oldest middle pairs are dropped first. If the first and latest pairs still do not fit, the first pair is dropped too, and the latest pair is always kept.
 
 ## Show the last answer
@@ -201,6 +203,7 @@ curl -LsSf https://olisemeka.dev/huh/install.sh | sh
 | `-ns`, `--no-search` | Disable web search for this request |
 | `-m`, `--model [name]` | Use a different model for this request; omit the name to pick one |
 | `--models [filter]` | List models, or pick and save your default model |
+| `--clear` | Delete the saved conversation |
 | `-l`, `--last` | Show the last answer again |
 | `-u`, `--update` | Update to the latest release from GitHub |
 | `--login` | Save your OpenRouter API key |

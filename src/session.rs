@@ -91,6 +91,16 @@ pub(crate) fn save_session(messages: &[Message]) -> Result<(), String> {
     save_json(&path, messages, "session")
 }
 
+pub(crate) fn clear_session() -> Result<bool, String> {
+    let path = state_path()?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path)
+        .map_err(|error| format!("failed to remove {}: {error}", path.display()))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
