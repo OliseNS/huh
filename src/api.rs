@@ -267,7 +267,10 @@ pub(crate) fn build_body(
     if !model.ends_with(":online") && search != SearchMode::Off {
         body["tools"] = json!([{ "type": "openrouter:web_search" }]);
         if search == SearchMode::On {
-            body["tool_choice"] = json!({ "type": "openrouter:web_search" });
+            // Naming the server tool in tool_choice is rejected (HTTP 400)
+            // by providers serving many models; with a single tool,
+            // "required" forces that same search call.
+            body["tool_choice"] = json!("required");
         }
     }
     body
@@ -360,10 +363,7 @@ mod tests {
             forced["tools"],
             json!([{ "type": "openrouter:web_search" }])
         );
-        assert_eq!(
-            forced["tool_choice"],
-            json!({ "type": "openrouter:web_search" })
-        );
+        assert_eq!(forced["tool_choice"], json!("required"));
     }
 
     #[test]
