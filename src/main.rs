@@ -2,6 +2,7 @@ mod api;
 mod cli;
 mod config;
 mod context;
+mod models;
 mod output;
 mod picker;
 mod render;
@@ -15,7 +16,7 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use cli::Options;
+use cli::{ModelSpec, Options};
 use config::Config;
 use session::Message;
 
@@ -56,6 +57,10 @@ fn dispatch() -> Result<ExitCode, String> {
                 config::show_config(api::BASE_URL)?;
                 return Ok(ExitCode::SUCCESS);
             }
+            "--models" => {
+                models::run(rest)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             "-u" | "--update" => {
                 cli::no_extra_args(rest, "--update")?;
                 update::run()?;
@@ -71,13 +76,15 @@ fn dispatch() -> Result<ExitCode, String> {
     }
 
     let options = Options::parse(&args)?;
-    let prompt = build_prompt(&options)?;
+    let model_override = resolve_model(&options)?;
+    let model_picked = matches!(options.model, Some(ModelSpec::Pick));
+    let prompt = build_prompt(&options, model_picked)?;
     if prompt.trim().is_empty() {
         eprintln!("USAGE: {program} <prompt>  (or pipe prompt on stdin)");
         return Ok(ExitCode::FAILURE);
     }
 
-    run_request(options, prompt)?;
+    run_request(options, prompt, model_override)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -88,19 +95,38 @@ fn show_last_answer() -> Result<(), String> {
     output::print_answer(answer)
 }
 
-fn build_prompt(options: &Options) -> Result<String, String> {
+fn resolve_model(options: &Options) -> Result<Option<String>, String> {
+    match &options.model {
+        Some(ModelSpec::Name(name)) => Ok(Some(name.clone())),
+        Some(ModelSpec::Pick) => {
+            let models = models::fetch_models()?;
+            Ok(Some(picker::pick_model(
+                &models,
+                "Pick a model for this request:",
+            )?))
+        }
+        None => Ok(None),
+    }
+}
+
+fn build_prompt(options: &Options, model_picked: bool) -> Result<String, String> {
     let paths = picker::resolve_files(&options.files)?;
     let files = context::load_files(&paths)?;
     let question = match (!options.prompt.is_empty()).then(|| options.prompt.join(" ")) {
         Some(question) => Some(question),
         None if !io::stdin().is_terminal() => Some(util::read_prompt_stdin()?),
         None if !files.is_empty() => Some(picker::ask_question(&paths)?),
+        None if model_picked => Some(picker::ask_freetext_question()?),
         None => None,
     };
     Ok(context::compose_question(question.as_deref(), &files))
 }
 
-fn run_request(options: Options, prompt: String) -> Result<(), String> {
+fn run_request(
+    options: Options,
+    prompt: String,
+    model_override: Option<String>,
+) -> Result<(), String> {
     let config = match Config::load() {
         Ok(config) => config,
         Err(error) => {
@@ -110,7 +136,7 @@ fn run_request(options: Options, prompt: String) -> Result<(), String> {
     };
     let api_key = config::resolved_api_key(&config)
         .ok_or_else(|| "no API key found; run `huh --login`".to_string())?;
-    let model = config::resolved_model(&config, options.model.as_deref());
+    let model = config::resolved_model(&config, model_override.as_deref());
     let search = config::resolved_search(&config, options.search);
 
     let mut history = if options.continue_session {

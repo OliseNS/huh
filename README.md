@@ -171,6 +171,14 @@ The default model is `openai/gpt-oss-120b:nitro`. Use `-m` to pick a different m
 huh -f src/main.rs -m openai/gpt-5-mini review this file and list the risks
 ```
 
+You do not need to know exact model IDs. Omit the name and `huh` opens a searchable picker of models currently listed on OpenRouter, then asks your question:
+
+```sh
+huh -m -s what changed in the latest Rust release
+```
+
+`huh --models [filter]` lists matching model IDs (for example `huh --models gpt-oss`). Run it with no filter in a terminal to pick a model and save it as your default model in the config file.
+
 `huh` only sees your question and the files you attach with `-f`. It cannot browse your repository or run commands.
 
 ## Update
@@ -191,7 +199,8 @@ curl -LsSf https://olisemeka.dev/huh/install.sh | sh
 | `-f`, `--file [path]` | Attach a file; omit the path to pick one |
 | `-s`, `--search` | Force a web search |
 | `-ns`, `--no-search` | Disable web search for this request |
-| `-m`, `--model <name>` | Use a different model for this request |
+| `-m`, `--model [name]` | Use a different model for this request; omit the name to pick one |
+| `--models [filter]` | List models, or pick and save your default model |
 | `-l`, `--last` | Show the last answer again |
 | `-u`, `--update` | Update to the latest release from GitHub |
 | `--login` | Save your OpenRouter API key |

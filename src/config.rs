@@ -90,6 +90,10 @@ pub(crate) fn resolved_search(config: &Config, option: Option<SearchMode>) -> Se
     option.or_else(|| config.search()).unwrap_or_default()
 }
 
+pub(crate) fn set_default_model(model: &str) -> Result<PathBuf, String> {
+    update_config(|config| config.model = Some(model.to_string()))
+}
+
 fn update_config(update: impl FnOnce(&mut Config)) -> Result<PathBuf, String> {
     let mut config = Config::load()?;
     update(&mut config);

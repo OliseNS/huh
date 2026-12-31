@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use crate::config::{DEFAULT_MODEL, SearchMode};
-use crate::util::non_empty;
 
 pub(crate) fn help() -> String {
     format!(
@@ -16,7 +15,7 @@ USAGE
 OPTIONS
   -c, --continue                continue the previous conversation
   -f, --file [path]             attach a file; omit path to pick one
-  -m, --model <name>            model for this request
+  -m, --model [name]            model for this request; omit name to pick one
   -s, --search                  force web search
   -ns, --no-search              disable web search
 
@@ -24,6 +23,7 @@ COMMANDS
   --login                       save your OpenRouter API key
   --logout                      remove the saved key
   --config                      show configuration
+  --models                      list models, or pick your default model
   -l, --last                    show the last answer again
   -u, --update                  update to the latest release from GitHub
   -V, --version
@@ -42,9 +42,15 @@ pub(crate) enum FileSpec {
     Pick,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelSpec {
+    Name(String),
+    Pick,
+}
+
 #[derive(Default)]
 pub(crate) struct Options {
-    pub(crate) model: Option<String>,
+    pub(crate) model: Option<ModelSpec>,
     pub(crate) search: Option<SearchMode>,
     pub(crate) continue_session: bool,
     pub(crate) files: Vec<FileSpec>,
@@ -64,14 +70,16 @@ impl Options {
             } else {
                 match arg.as_str() {
                     "--" => literal = true,
-                    "-m" | "--model" => {
-                        let value = next_value(args, &mut index, arg)?;
-                        options.model = Some(
-                            non_empty(value)
-                                .ok_or_else(|| format!("{arg} value cannot be empty"))?
-                                .to_string(),
-                        );
-                    }
+                    "-m" | "--model" => match args.get(index + 1) {
+                        Some(value) if !value.starts_with('-') => {
+                            if value.is_empty() {
+                                return Err(format!("{arg} value cannot be empty"));
+                            }
+                            options.model = Some(ModelSpec::Name(value.clone()));
+                            index += 1;
+                        }
+                        _ => options.model = Some(ModelSpec::Pick),
+                    },
                     "-f" | "--file" => match args.get(index + 1) {
                         Some(value) if !value.starts_with('-') => {
                             if value.is_empty() {
@@ -101,13 +109,6 @@ impl Options {
 
         Ok(options)
     }
-}
-
-fn next_value<'a>(args: &'a [String], index: &mut usize, option: &str) -> Result<&'a str, String> {
-    *index += 1;
-    args.get(*index)
-        .map(String::as_str)
-        .ok_or_else(|| format!("{option} requires a value"))
 }
 
 pub(crate) fn no_extra_args(args: &[String], option: &str) -> Result<(), String> {
@@ -141,7 +142,10 @@ mod tests {
             "hello",
             "world",
         ]);
-        assert_eq!(short.model.as_deref(), Some("vendor/model"));
+        assert_eq!(
+            short.model,
+            Some(ModelSpec::Name("vendor/model".to_string()))
+        );
         assert_eq!(short.search, Some(SearchMode::On));
         assert!(short.continue_session);
         assert_eq!(
@@ -163,7 +167,10 @@ mod tests {
             "a.rs",
             "hi",
         ]);
-        assert_eq!(long.model.as_deref(), Some("vendor/model"));
+        assert_eq!(
+            long.model,
+            Some(ModelSpec::Name("vendor/model".to_string()))
+        );
         assert_eq!(long.search, Some(SearchMode::Off));
         assert!(long.continue_session);
         assert_eq!(long.files, vec![FileSpec::Path(PathBuf::from("a.rs"))]);
@@ -184,6 +191,23 @@ mod tests {
             mixed.files,
             vec![FileSpec::Path(PathBuf::from("a.rs")), FileSpec::Pick]
         );
+    }
+
+    #[test]
+    fn parses_interactive_model_picks() {
+        assert_eq!(parse(&["-m"]).model, Some(ModelSpec::Pick));
+
+        let with_flag = parse(&["-m", "-s", "hello"]);
+        assert_eq!(with_flag.model, Some(ModelSpec::Pick));
+        assert_eq!(with_flag.search, Some(SearchMode::On));
+        assert_eq!(with_flag.prompt.join(" "), "hello");
+
+        let named = parse(&["--model", "vendor/model", "hi"]);
+        assert_eq!(
+            named.model,
+            Some(ModelSpec::Name("vendor/model".to_string()))
+        );
+        assert_eq!(named.prompt.join(" "), "hi");
     }
 
     #[test]
@@ -239,6 +263,7 @@ mod tests {
             "--login",
             "--logout",
             "--config",
+            "--models",
             "-l",
             "--last",
             "-u",

@@ -2,9 +2,10 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 use inquire::autocompletion::{Autocomplete, Replacement};
-use inquire::{CustomUserError, InquireError, Text};
+use inquire::{CustomUserError, InquireError, Select, Text};
 
 use crate::cli::FileSpec;
+use crate::models::ModelInfo;
 
 const MAX_SUGGESTIONS: usize = 20;
 const PAGE_SIZE: usize = 10;
@@ -19,8 +20,36 @@ pub(crate) fn resolve_files(specs: &[FileSpec]) -> Result<Vec<PathBuf>, String> 
         .collect()
 }
 
+pub(crate) fn pick_model(models: &[ModelInfo], message: &str) -> Result<String, String> {
+    require_terminal("pass a model name explicitly instead")?;
+    let labels: Vec<String> = models.iter().map(ModelInfo::label).collect();
+    let chosen = Select::new(message, labels)
+        .with_page_size(15)
+        .with_help_message("Type to filter · Enter selects · Esc cancels")
+        .prompt()
+        .map_err(prompt_error)?;
+    models
+        .iter()
+        .find(|model| model.label() == chosen)
+        .map(|model| model.id.clone())
+        .ok_or_else(|| "picked model was not in the list".to_string())
+}
+
+pub(crate) fn ask_freetext_question() -> Result<String, String> {
+    require_terminal("pass a question as an argument")?;
+    loop {
+        let answer = Text::new("Ask a question:")
+            .with_help_message("Type your question, or Ctrl-C to cancel")
+            .prompt()
+            .map_err(prompt_error)?;
+        if !answer.trim().is_empty() {
+            return Ok(answer);
+        }
+    }
+}
+
 pub(crate) fn ask_question(files: &[PathBuf]) -> Result<String, String> {
-    require_terminal()?;
+    require_terminal("pass -f <path> and a question")?;
     let default = if files.len() == 1 {
         "Explain this file."
     } else {
@@ -44,7 +73,7 @@ pub(crate) fn ask_question(files: &[PathBuf]) -> Result<String, String> {
 }
 
 fn pick_file() -> Result<PathBuf, String> {
-    require_terminal()?;
+    require_terminal("pass -f <path> and a question")?;
     let mut initial = None;
     let mut notice = None;
 
@@ -91,11 +120,11 @@ fn resolve_path(answer: &str) -> Option<PathBuf> {
     None
 }
 
-fn require_terminal() -> Result<(), String> {
+fn require_terminal(hint: &str) -> Result<(), String> {
     if io::stdin().is_terminal() && io::stderr().is_terminal() {
         Ok(())
     } else {
-        Err("interactive prompts need a terminal; pass -f <path> and a question".to_string())
+        Err(format!("interactive prompts need a terminal; {hint}"))
     }
 }
 
