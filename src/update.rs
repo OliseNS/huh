@@ -1,7 +1,9 @@
+use std::cmp::Ordering;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -14,8 +16,23 @@ pub(crate) fn run() -> Result<(), String> {
     let asset = asset_for_target(target);
     let current = env::current_exe()
         .map_err(|error| format!("failed to find the current executable: {error}"))?;
+    let current_version = env!("CARGO_PKG_VERSION");
+    let tag = latest_tag()?;
+    match compare_versions(current_version, &tag) {
+        Some(Ordering::Greater) => {
+            println!(
+                "huh {current_version} is newer than the latest release ({tag}); nothing to do"
+            );
+            return Ok(());
+        }
+        Some(Ordering::Equal) => {
+            println!("huh {current_version} is already the latest version ({tag})");
+            return Ok(());
+        }
+        _ => {}
+    }
 
-    println!("Downloading {asset} from the latest release...");
+    println!("Downloading {asset} ({tag}) from the latest release...");
     let archive = download(&format!("{LATEST_RELEASE}/{asset}"))?;
     let sums = download(&format!("{LATEST_RELEASE}/sha256sums.txt"))?;
     let sums = String::from_utf8(sums)
@@ -31,7 +48,12 @@ pub(crate) fn run() -> Result<(), String> {
     let _ = fs::remove_dir_all(&work);
     result?;
 
-    println!("Updated {}", current.display());
+    println!(
+        "Updated {} from {} to {}",
+        current.display(),
+        current_version,
+        tag
+    );
     Ok(())
 }
 
@@ -53,6 +75,53 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .limit(64 * 1024 * 1024)
         .read_to_vec()
         .map_err(|error| format!("failed to download {url}: {error}"))
+}
+
+fn latest_tag() -> Result<String, String> {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let url = format!("{REPO_URL}/releases/latest");
+    let response = agent
+        .head(&url)
+        .call()
+        .map_err(|error| format!("failed to determine the latest version: {error}"))?;
+    if !response.status().is_redirection() {
+        return Err(format!(
+            "failed to determine the latest version: HTTP {}",
+            response.status()
+        ));
+    }
+    let location = response
+        .headers()
+        .get(ureq::http::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| "failed to determine the latest version: no redirect".to_string())?;
+    tag_from_location(location)
+        .ok_or_else(|| "failed to determine the latest version: malformed redirect".to_string())
+}
+
+fn tag_from_location(location: &str) -> Option<String> {
+    let tag = location.rsplit("/tag/").next()?;
+    let tag = tag.trim().trim_end_matches('/');
+    (!tag.is_empty() && !tag.contains('/')).then(|| tag.to_string())
+}
+
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = version.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn compare_versions(current: &str, latest_tag: &str) -> Option<Ordering> {
+    Some(parse_version(current)?.cmp(&parse_version(latest_tag)?))
 }
 
 fn install_archive(
@@ -286,5 +355,30 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn tag_extraction_from_release_redirect() {
+        assert_eq!(
+            tag_from_location("https://github.com/OliseNS/huh/releases/tag/v0.2.1").as_deref(),
+            Some("v0.2.1")
+        );
+        assert_eq!(
+            tag_from_location("https://github.com/OliseNS/huh/releases"),
+            None
+        );
+        assert_eq!(
+            tag_from_location("https://github.com/OliseNS/huh/releases/tag/"),
+            None
+        );
+    }
+
+    #[test]
+    fn version_comparison_handles_equal_newer_and_older() {
+        assert_eq!(compare_versions("0.2.1", "v0.2.1"), Some(Ordering::Equal));
+        assert_eq!(compare_versions("0.2.2", "v0.2.1"), Some(Ordering::Greater));
+        assert_eq!(compare_versions("0.2.0", "v0.2.1"), Some(Ordering::Less));
+        assert_eq!(compare_versions("0.1.9", "v0.2.0"), Some(Ordering::Less));
+        assert_eq!(compare_versions("0.2", "v0.2.1"), None);
     }
 }
