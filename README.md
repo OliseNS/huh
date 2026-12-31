@@ -175,13 +175,13 @@ huh -f src/main.rs -m openai/gpt-5-mini review this file and list the risks
 
 ## Update
 
-If you installed with the curl script, run it again to get the latest release:
+Run `huh -u` to update to the latest GitHub release. It downloads the release binary for your platform, verifies its SHA-256 checksum against the release's `sha256sums.txt`, and replaces the running binary — however it was originally installed. A failed download or checksum leaves the current binary untouched, so your local source tree is never used as the update source.
+
+Re-running the installer also installs the latest release:
 
 ```sh
 curl -LsSf https://olisemeka.dev/huh/install.sh | sh
 ```
-
-If you installed from source, `huh -u` rebuilds and reinstalls the running binary. It uses the source tree the binary was built from and does not run `git pull`, so do that first. The build happens before the install, so a failed build leaves the current binary untouched.
 
 ## Options
 
@@ -193,7 +193,7 @@ If you installed from source, `huh -u` rebuilds and reinstalls the running binar
 | `-ns`, `--no-search` | Disable web search for this request |
 | `-m`, `--model <name>` | Use a different model for this request |
 | `-l`, `--last` | Show the last answer again |
-| `-u`, `--update` | Rebuild and install from source |
+| `-u`, `--update` | Update to the latest release from GitHub |
 | `--login` | Save your OpenRouter API key |
 | `--logout` | Remove the saved API key |
 | `--config` | Show the current configuration |

@@ -25,7 +25,7 @@ COMMANDS
   --logout                      remove the saved key
   --config                      show configuration
   -l, --last                    show the last answer again
-  -u, --update                  rebuild and install from source
+  -u, --update                  update to the latest release from GitHub
   -V, --version
   -h, --help
 
