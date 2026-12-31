@@ -1,4 +1,6 @@
-use std::fs::{self, File};
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::fs::{self, File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -12,42 +14,41 @@ pub(crate) struct FileContext {
     pub(crate) contents: String,
 }
 
+fn read_error(path: &Path, error: impl std::fmt::Display) -> String {
+    format!("failed to read {}: {error}", path.display())
+}
+
+fn require_regular_file(path: &Path, metadata: &Metadata) -> Result<(), String> {
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(read_error(path, "not a regular file"))
+    }
+}
+
 pub(crate) fn load_files(paths: &[PathBuf]) -> Result<Vec<FileContext>, String> {
     let mut total = 0u64;
     let mut files = Vec::with_capacity(paths.len());
 
     for path in paths {
-        let metadata = fs::metadata(path)
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-        if !metadata.is_file() {
-            return Err(format!(
-                "failed to read {}: not a regular file",
-                path.display()
-            ));
-        }
+        // Check metadata before opening so named pipes / devices do not block on open.
+        let metadata = fs::metadata(path).map_err(|error| read_error(path, error))?;
+        require_regular_file(path, &metadata)?;
         if metadata.len() > FILE_LIMIT_BYTES {
             return Err(file_too_large(path, metadata.len()));
         }
 
-        let file = File::open(path)
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-        let metadata = file
-            .metadata()
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
-        if !metadata.is_file() {
-            return Err(format!(
-                "failed to read {}: not a regular file",
-                path.display()
-            ));
-        }
+        let file = File::open(path).map_err(|error| read_error(path, error))?;
+        let metadata = file.metadata().map_err(|error| read_error(path, error))?;
+        require_regular_file(path, &metadata)?;
 
         let cap = FILE_LIMIT_BYTES
             .min(TOTAL_LIMIT_BYTES.saturating_sub(total))
             .saturating_add(1);
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(metadata.len().min(cap) as usize);
         file.take(cap)
             .read_to_end(&mut bytes)
-            .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            .map_err(|error| read_error(path, error))?;
 
         let size = bytes.len() as u64;
         if size > FILE_LIMIT_BYTES {
@@ -60,8 +61,7 @@ pub(crate) fn load_files(paths: &[PathBuf]) -> Result<Vec<FileContext>, String> 
         }
         total += size;
 
-        let contents = String::from_utf8(bytes)
-            .map_err(|_| format!("failed to read {}: not valid UTF-8", path.display()))?;
+        let contents = String::from_utf8(bytes).map_err(|_| read_error(path, "not valid UTF-8"))?;
         files.push(FileContext {
             path: path.clone(),
             contents,
@@ -79,44 +79,67 @@ fn file_too_large(path: &Path, size: u64) -> String {
 }
 
 pub(crate) fn compose_question(question: Option<&str>, files: &[FileContext]) -> String {
-    let mut sections = Vec::new();
-    if let Some(question) = question.and_then(non_empty) {
-        sections.push(question.to_string());
+    let question = question.and_then(non_empty);
+    let capacity = question.map_or(0, str::len)
+        + files
+            .iter()
+            .map(|file| file.contents.len() + 32)
+            .sum::<usize>();
+    let mut output = String::with_capacity(capacity);
+
+    if let Some(question) = question {
+        output.push_str(question);
     }
-    sections.extend(files.iter().map(format_file));
-    sections.join("\n\n")
+
+    for file in files {
+        if !output.is_empty() {
+            output.push_str("\n\n");
+        }
+        let label = format!("File: {}", file.path.display());
+        let contents = file.contents.trim_end();
+        let fence_len = longest_backtick_run(contents).max(2) + 1;
+        output.push_str(&sanitize_label(&label));
+        output.push('\n');
+        push_backticks(&mut output, fence_len);
+        output.push('\n');
+        output.push_str(contents);
+        output.push('\n');
+        push_backticks(&mut output, fence_len);
+    }
+
+    output
 }
 
-fn format_file(file: &FileContext) -> String {
-    fenced_block(
-        &format!("File: {}", file.path.display()),
-        file.contents.trim_end(),
+fn push_backticks(out: &mut String, count: usize) {
+    let _ = write!(out, "{:`<count$}", "");
+}
+
+fn sanitize_label(label: &str) -> Cow<'_, str> {
+    if !label
+        .chars()
+        .any(|character| character.is_control() || character == '`')
+    {
+        return Cow::Borrowed(label);
+    }
+    Cow::Owned(
+        label
+            .chars()
+            .map(|character| {
+                if character.is_control() || character == '`' {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect(),
     )
 }
 
-fn fenced_block(label: &str, contents: &str) -> String {
-    let fence = "`".repeat(longest_run(contents, '`').max(2) + 1);
-    format!("{}\n{fence}\n{contents}\n{fence}", sanitize_label(label))
-}
-
-fn sanitize_label(label: &str) -> String {
-    label
-        .chars()
-        .map(|character| {
-            if character.is_control() || character == '`' {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
-}
-
-fn longest_run(text: &str, needle: char) -> usize {
+fn longest_backtick_run(text: &str) -> usize {
     let mut longest = 0;
     let mut current = 0;
-    for character in text.chars() {
-        if character == needle {
+    for &byte in text.as_bytes() {
+        if byte == b'`' {
             current += 1;
             longest = longest.max(current);
         } else {

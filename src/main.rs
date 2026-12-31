@@ -82,8 +82,7 @@ fn dispatch() -> Result<ExitCode, String> {
 
     let options = Options::parse(&args)?;
     let model_override = resolve_model(&options)?;
-    let model_picked = matches!(options.model, Some(ModelSpec::Pick));
-    let prompt = build_prompt(&options, model_picked)?;
+    let prompt = build_prompt(&options)?;
     if prompt.trim().is_empty() {
         eprintln!("USAGE: {program} <prompt>  (or pipe prompt on stdin)");
         return Ok(ExitCode::FAILURE);
@@ -123,9 +122,10 @@ fn resolve_model(options: &Options) -> Result<Option<String>, String> {
     }
 }
 
-fn build_prompt(options: &Options, model_picked: bool) -> Result<String, String> {
+fn build_prompt(options: &Options) -> Result<String, String> {
     let paths = picker::resolve_files(&options.files)?;
     let files = context::load_files(&paths)?;
+    let model_picked = matches!(options.model, Some(ModelSpec::Pick));
     let question = match (!options.prompt.is_empty()).then(|| options.prompt.join(" ")) {
         Some(question) => Some(question),
         None if !io::stdin().is_terminal() => Some(util::read_prompt_stdin()?),
@@ -167,10 +167,9 @@ fn run_request(
 
     let body = api::build_body(&model, &history, search);
 
-    let agent = api::agent();
     let spinner = output::Spinner::start();
     let started = Instant::now();
-    let response = api::post_chat(&agent, &api_key, &body)?;
+    let response = api::post_chat(api::agent(), &api_key, &body)?;
     let answer = output::stream_answer(response, spinner, started)?;
     if answer.trim().is_empty() {
         return Err("model returned no answer content".to_string());

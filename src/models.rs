@@ -1,7 +1,8 @@
-use std::io::{self, IsTerminal};
+use std::fmt;
 
 use serde::Deserialize;
 
+use crate::util::{contains_ignore_case, is_interactive_tty};
 use crate::{api, config, picker};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,12 +12,23 @@ pub(crate) struct ModelInfo {
 }
 
 impl ModelInfo {
-    pub(crate) fn label(&self) -> String {
+    pub(crate) fn fmt_label(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.name.is_empty() || self.name == self.id {
-            self.id.clone()
+            f.write_str(&self.id)
         } else {
-            format!("{} ({})", self.id, self.name)
+            write!(f, "{} ({})", self.id, self.name)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn label(&self) -> String {
+        struct Label<'a>(&'a ModelInfo);
+        impl fmt::Display for Label<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt_label(f)
+            }
+        }
+        Label(self).to_string()
     }
 }
 
@@ -33,25 +45,13 @@ struct ModelEntry {
 }
 
 pub(crate) fn fetch_models() -> Result<Vec<ModelInfo>, String> {
-    let agent = api::agent();
     let url = format!("{}/models", api::BASE_URL);
-    let mut response = agent
-        .get(&url)
-        .header("Accept", "application/json")
-        .call()
-        .map_err(|error| format!("failed to fetch models: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "failed to fetch models: HTTP {}",
-            response.status()
-        ));
-    }
-    let text = response
-        .body_mut()
-        .with_config()
-        .limit(8 * 1024 * 1024)
-        .read_to_string()
-        .map_err(|error| format!("failed to fetch models: {error}"))?;
+    let text = api::get_text(
+        &url,
+        Some("application/json"),
+        8 * 1024 * 1024,
+        "failed to fetch models",
+    )?;
     parse_models(&text)
 }
 
@@ -61,6 +61,7 @@ pub(crate) fn parse_models(text: &str) -> Result<Vec<ModelInfo>, String> {
     let mut models: Vec<ModelInfo> = response
         .data
         .into_iter()
+        .filter(|entry| !entry.id.is_empty())
         .map(|entry| ModelInfo {
             name: if entry.name.is_empty() {
                 entry.id.clone()
@@ -69,7 +70,6 @@ pub(crate) fn parse_models(text: &str) -> Result<Vec<ModelInfo>, String> {
             },
             id: entry.id,
         })
-        .filter(|model| !model.id.is_empty())
         .collect();
     models.sort_by(|left, right| left.id.cmp(&right.id));
     models.dedup_by(|left, right| left.id == right.id);
@@ -79,29 +79,25 @@ pub(crate) fn parse_models(text: &str) -> Result<Vec<ModelInfo>, String> {
     Ok(models)
 }
 
-pub(crate) fn filter_models(models: &[ModelInfo], filter: &str) -> Vec<ModelInfo> {
-    let needle = filter.trim().to_lowercase();
+pub(crate) fn retain_matching_models(models: &mut Vec<ModelInfo>, filter: &str) {
+    let needle = filter.trim();
     if needle.is_empty() {
-        return models.to_vec();
+        return;
     }
-    models
-        .iter()
-        .filter(|model| {
-            model.id.to_lowercase().contains(&needle) || model.name.to_lowercase().contains(&needle)
-        })
-        .cloned()
-        .collect()
+    models.retain(|model| {
+        contains_ignore_case(&model.id, needle) || contains_ignore_case(&model.name, needle)
+    });
 }
 
 pub(crate) fn run(rest: &[String]) -> Result<(), String> {
     let filter = rest.join(" ");
-    let models = filter_models(&fetch_models()?, &filter);
+    let mut models = fetch_models()?;
+    retain_matching_models(&mut models, &filter);
     if models.is_empty() {
         return Err(format!("no models match '{filter}'"));
     }
 
-    let interactive =
-        filter.trim().is_empty() && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let interactive = filter.trim().is_empty() && is_interactive_tty();
     if interactive {
         let id = picker::pick_model(&models, "Pick a model to save as your default:")?;
         let path = config::set_default_model(&id)?;
@@ -150,10 +146,15 @@ mod tests {
                 name: "Anthropic: Claude".to_string(),
             },
         ];
-        assert_eq!(filter_models(&models, "GPT-OSS").len(), 1);
-        assert_eq!(filter_models(&models, "claude").len(), 1);
-        assert_eq!(filter_models(&models, "").len(), 2);
-        assert!(filter_models(&models, "nope").is_empty());
+        let filter = |query: &str| {
+            let mut copy = models.clone();
+            retain_matching_models(&mut copy, query);
+            copy
+        };
+        assert_eq!(filter("GPT-OSS").len(), 1);
+        assert_eq!(filter("claude").len(), 1);
+        assert_eq!(filter("").len(), 2);
+        assert!(filter("nope").is_empty());
     }
 
     #[test]

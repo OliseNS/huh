@@ -7,16 +7,63 @@ use unicode_width::UnicodeWidthChar;
 
 pub(crate) const RESET: &str = "\x1b[0m";
 pub(crate) const GREEN: &str = "\x1b[32m";
+pub(crate) const DIM: &str = "\x1b[2m";
 
 const BOLD: &str = "\x1b[1m";
-pub(crate) const DIM: &str = "\x1b[2m";
 const ITALIC: &str = "\x1b[3m";
 const UNDERLINE: &str = "\x1b[4m";
 const STRIKETHROUGH: &str = "\x1b[9m";
 const CYAN: &str = "\x1b[36m";
 const YELLOW: &str = "\x1b[33m";
 const BLUE: &str = "\x1b[94m";
+#[cfg(test)]
 const HEADING: &str = "\x1b[1m\x1b[36m";
+
+const STYLE_TABLE: [(u8, &str); 8] = [
+    (Style::BOLD.0, BOLD),
+    (Style::DIM.0, DIM),
+    (Style::ITALIC.0, ITALIC),
+    (Style::UNDERLINE.0, UNDERLINE),
+    (Style::STRIKETHROUGH.0, STRIKETHROUGH),
+    (Style::CYAN.0, CYAN),
+    (Style::YELLOW.0, YELLOW),
+    (Style::BLUE.0, BLUE),
+];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Style(u8);
+
+impl Style {
+    const NONE: Self = Self(0);
+    const BOLD: Self = Self(1 << 0);
+    const DIM: Self = Self(1 << 1);
+    const ITALIC: Self = Self(1 << 2);
+    const UNDERLINE: Self = Self(1 << 3);
+    const STRIKETHROUGH: Self = Self(1 << 4);
+    const CYAN: Self = Self(1 << 5);
+    const YELLOW: Self = Self(1 << 6);
+    const BLUE: Self = Self(1 << 7);
+    const HEADING: Self = Self(Self::BOLD.0 | Self::CYAN.0);
+    const QUOTE: Self = Self(Self::DIM.0 | Self::ITALIC.0);
+    const LINK: Self = Self(Self::UNDERLINE.0 | Self::BLUE.0);
+
+    const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    fn write_ansi(self, out: &mut impl Write) -> io::Result<()> {
+        for (bit, code) in STYLE_TABLE {
+            if self.0 & bit != 0 {
+                out.write_all(code.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) fn color_allowed() -> bool {
     env::var_os("NO_COLOR").is_none() && env::var("TERM").is_ok_and(|term| term != "dumb")
@@ -44,16 +91,22 @@ struct Table {
 
 struct Cell {
     runs: Vec<Run>,
+    words: Vec<Vec<Run>>,
     natural: usize,
     longest_word: usize,
 }
 
 impl Cell {
-    fn new(text: &str, base: &[&'static str]) -> Self {
-        let text = text.replace('\t', "    ");
-        let runs = inline_runs(&text, base);
+    fn new(text: &str, base: Style) -> Self {
+        let normalized: Cow<'_, str> = if text.contains('\t') {
+            Cow::Owned(text.replace('\t', "    "))
+        } else {
+            Cow::Borrowed(text)
+        };
+        let runs = inline_runs(&normalized, base);
         let natural = runs_width(&runs).max(1);
-        let longest_word = words(&runs)
+        let words = words(&runs);
+        let longest_word = words
             .iter()
             .map(|word| runs_width(word))
             .max()
@@ -61,6 +114,7 @@ impl Cell {
             .max(1);
         Self {
             runs,
+            words,
             natural,
             longest_word,
         }
@@ -113,42 +167,6 @@ impl Renderer {
         Self::new(false, false)
     }
 
-    pub(crate) fn will_emit(&self, text: &str) -> bool {
-        if !self.markdown {
-            return !text.is_empty();
-        }
-
-        let Some(last_newline) = text.rfind('\n') else {
-            return false;
-        };
-        let mut table_active = self.table.is_some();
-        let mut table_header = self.table_header.is_some();
-
-        for line in text[..last_newline].split('\n') {
-            if table_active {
-                if is_table_row(line) {
-                    continue;
-                }
-                return true;
-            }
-            if table_header {
-                if delimiter_alignments(line).is_some() {
-                    table_active = true;
-                    table_header = false;
-                    continue;
-                }
-                return true;
-            }
-            if is_table_row(line) {
-                table_header = true;
-                continue;
-            }
-            return true;
-        }
-
-        false
-    }
-
     pub(crate) fn write(&mut self, text: &str, out: &mut impl Write) -> io::Result<()> {
         if !self.markdown {
             if !text.is_empty() {
@@ -159,11 +177,26 @@ impl Renderer {
             return out.flush();
         }
 
-        self.pending.push_str(text);
-        while let Some(position) = self.pending.find('\n') {
-            let rest = self.pending.split_off(position + 1);
-            let line = std::mem::replace(&mut self.pending, rest);
-            self.render_line(line.trim_end_matches(['\r', '\n']), out)?;
+        let mut remaining = text;
+        if !self.pending.is_empty() {
+            if let Some(position) = remaining.find('\n') {
+                self.pending.push_str(&remaining[..position]);
+                let line = std::mem::take(&mut self.pending);
+                self.render_line(line.trim_end_matches('\r'), out)?;
+                remaining = &remaining[position + 1..];
+            } else {
+                self.pending.push_str(remaining);
+                return out.flush();
+            }
+        }
+
+        if let Some(last_newline) = remaining.rfind('\n') {
+            for line in remaining[..last_newline].split('\n') {
+                self.render_line(line.trim_end_matches('\r'), out)?;
+            }
+            self.pending.push_str(&remaining[last_newline + 1..]);
+        } else {
+            self.pending.push_str(remaining);
         }
         out.flush()
     }
@@ -189,11 +222,10 @@ impl Renderer {
     }
 
     fn render_line(&mut self, line: &str, out: &mut impl Write) -> io::Result<()> {
-        let indent_len: usize = line
-            .chars()
-            .take_while(|&character| character == ' ' || character == '\t')
-            .map(char::len_utf8)
-            .sum();
+        let indent_len = line
+            .bytes()
+            .take_while(|&byte| byte == b' ' || byte == b'\t')
+            .count();
         let indent = &line[..indent_len];
         let trimmed = &line[indent_len..];
 
@@ -213,13 +245,15 @@ impl Renderer {
 
         if let Some((marker, count, info)) = fence_open(trimmed) {
             let info = sanitize(info);
-            let label = if info.is_empty() {
-                String::new()
-            } else {
-                format!(" {info}")
-            };
             out.write_all(indent.as_bytes())?;
-            self.write_styled(out, DIM, &format!("╭─{label}"))?;
+            self.with_style(out, DIM, |out| {
+                if info.is_empty() {
+                    out.write_all("╭─".as_bytes())
+                } else {
+                    out.write_all("╭─ ".as_bytes())?;
+                    out.write_all(info.as_bytes())
+                }
+            })?;
             writeln!(out)?;
             self.fence = Some(Fence {
                 indent: indent.to_string(),
@@ -276,13 +310,18 @@ impl Renderer {
 
         if let Some(text) = heading(trimmed) {
             out.write_all(indent.as_bytes())?;
-            return self.write_inline_line(out, text, &[HEADING]);
+            return self.write_inline_line(out, text, Style::HEADING);
         }
 
         if let Some((depth, text)) = blockquote(trimmed) {
             out.write_all(indent.as_bytes())?;
-            self.write_styled(out, DIM, &"│ ".repeat(depth))?;
-            return self.write_inline_line(out, text, &[DIM, ITALIC]);
+            self.with_style(out, DIM, |out| {
+                for _ in 0..depth {
+                    out.write_all("│ ".as_bytes())?;
+                }
+                Ok(())
+            })?;
+            return self.write_inline_line(out, text, Style::QUOTE);
         }
 
         if let Some((marker, text)) = list_item(trimmed) {
@@ -305,19 +344,14 @@ impl Renderer {
                 }
             }
             out.write_all(b" ")?;
-            return self.write_inline_line(out, text, &[]);
+            return self.write_inline_line(out, text, Style::NONE);
         }
 
         out.write_all(indent.as_bytes())?;
-        self.write_inline_line(out, trimmed, &[])
+        self.write_inline_line(out, trimmed, Style::NONE)
     }
 
-    fn write_inline_line(
-        &self,
-        out: &mut impl Write,
-        text: &str,
-        base: &[&'static str],
-    ) -> io::Result<()> {
+    fn write_inline_line(&self, out: &mut impl Write, text: &str, base: Style) -> io::Result<()> {
         let runs = inline_runs(text, base);
         self.write_runs(out, &runs)?;
         writeln!(out)
@@ -346,7 +380,7 @@ impl Renderer {
             .map(|index| {
                 Cell::new(
                     table.header.get(index).map_or("", String::as_str),
-                    &[HEADING],
+                    Style::HEADING,
                 )
             })
             .collect();
@@ -355,31 +389,23 @@ impl Renderer {
             .iter()
             .map(|row| {
                 (0..columns)
-                    .map(|index| Cell::new(row.get(index).map_or("", String::as_str), &[]))
+                    .map(|index| Cell::new(row.get(index).map_or("", String::as_str), Style::NONE))
                     .collect()
             })
             .collect();
 
-        let natural: Vec<usize> = (0..columns)
-            .map(|index| {
-                rows.iter()
-                    .map(|row| row[index].natural)
-                    .max()
-                    .unwrap_or(0)
-                    .max(header[index].natural)
-                    .max(1)
-            })
-            .collect();
-        let minima: Vec<usize> = (0..columns)
-            .map(|index| {
-                rows.iter()
-                    .map(|row| row[index].longest_word)
-                    .max()
-                    .unwrap_or(0)
-                    .max(header[index].longest_word)
-                    .max(1)
-            })
-            .collect();
+        let mut natural = vec![1usize; columns];
+        let mut minima = vec![1usize; columns];
+        for (index, cell) in header.iter().enumerate() {
+            natural[index] = natural[index].max(cell.natural);
+            minima[index] = minima[index].max(cell.longest_word);
+        }
+        for row in &rows {
+            for (index, cell) in row.iter().enumerate() {
+                natural[index] = natural[index].max(cell.natural);
+                minima[index] = minima[index].max(cell.longest_word);
+            }
+        }
 
         let indent = &table.indent;
         let available = self
@@ -389,7 +415,7 @@ impl Renderer {
         let chrome = columns * 3 + 1;
         let content = available.saturating_sub(chrome);
         let widths = if natural.iter().sum::<usize>() <= content {
-            natural.clone()
+            natural
         } else {
             match allocate_widths(&natural, &minima, content) {
                 Some(widths) => widths,
@@ -400,37 +426,49 @@ impl Renderer {
         let header_lines: Vec<Vec<Vec<Run>>> = header
             .iter()
             .zip(&widths)
-            .map(|(cell, width)| wrap_runs(&cell.runs, *width))
+            .map(|(cell, width)| wrap_words(&cell.words, *width))
             .collect();
         let row_lines: Vec<Vec<Vec<Vec<Run>>>> = rows
             .iter()
             .map(|row| {
                 row.iter()
                     .zip(&widths)
-                    .map(|(cell, width)| wrap_runs(&cell.runs, *width))
+                    .map(|(cell, width)| wrap_words(&cell.words, *width))
                     .collect()
             })
             .collect();
 
-        let border = |left: &str, middle: &str, right: &str| {
-            let segments: Vec<String> = widths.iter().map(|width| "─".repeat(width + 2)).collect();
-            format!("{left}{}{right}", segments.join(middle))
-        };
-
-        out.write_all(indent.as_bytes())?;
-        self.write_styled(out, CYAN, &border("┌", "┬", "┐"))?;
-        writeln!(out)?;
+        self.write_table_border(out, indent, &widths, "┌", "┬", "┐")?;
         self.write_table_row(out, indent, &header_lines, &widths, &align)?;
         if !rows.is_empty() {
-            out.write_all(indent.as_bytes())?;
-            self.write_styled(out, CYAN, &border("├", "┼", "┤"))?;
-            writeln!(out)?;
+            self.write_table_border(out, indent, &widths, "├", "┼", "┤")?;
             for row in &row_lines {
                 self.write_table_row(out, indent, row, &widths, &align)?;
             }
         }
+        self.write_table_border(out, indent, &widths, "└", "┴", "┘")
+    }
+
+    fn write_table_border(
+        &self,
+        out: &mut impl Write,
+        indent: &str,
+        widths: &[usize],
+        left: &str,
+        middle: &str,
+        right: &str,
+    ) -> io::Result<()> {
         out.write_all(indent.as_bytes())?;
-        self.write_styled(out, CYAN, &border("└", "┴", "┘"))?;
+        self.with_style(out, CYAN, |out| {
+            out.write_all(left.as_bytes())?;
+            for (index, width) in widths.iter().enumerate() {
+                if index > 0 {
+                    out.write_all(middle.as_bytes())?;
+                }
+                write_horizontal_rule(out, *width + 2)?;
+            }
+            out.write_all(right.as_bytes())
+        })?;
         writeln!(out)
     }
 
@@ -458,14 +496,9 @@ impl Renderer {
                     Align::Right => (padding, 0),
                     Align::Center => (padding / 2, padding - padding / 2),
                 };
-                out.write_all(b" ")?;
-                for _ in 0..left {
-                    out.write_all(b" ")?;
-                }
+                write_spaces(out, left + 1)?;
                 self.write_runs(out, line)?;
-                for _ in 0..right {
-                    out.write_all(b" ")?;
-                }
+                write_spaces(out, right)?;
                 self.write_styled(out, CYAN, " │")?;
             }
             writeln!(out)?;
@@ -485,7 +518,7 @@ impl Renderer {
             let mut runs = Vec::new();
             for (index, cell) in header.iter().enumerate() {
                 if index > 0 {
-                    push_fragment(&mut runs, " · ", &[]);
+                    push_fragment(&mut runs, " · ", Style::NONE);
                 }
                 append_runs(&mut runs, &cell.runs);
             }
@@ -505,7 +538,7 @@ impl Renderer {
                     && let Some(label) = header.get(index).filter(|label| !label.runs.is_empty())
                 {
                     append_runs(&mut runs, &label.runs);
-                    push_fragment(&mut runs, ": ", &[]);
+                    push_fragment(&mut runs, ": ", Style::NONE);
                 }
                 append_runs(&mut runs, &cell.runs);
                 self.write_stacked_lines(out, indent, &runs, width)?;
@@ -521,7 +554,8 @@ impl Renderer {
         runs: &[Run],
         width: usize,
     ) -> io::Result<()> {
-        for line in wrap_runs(runs, width.saturating_sub(2).max(1)) {
+        let cell_words = words(runs);
+        for line in wrap_words(&cell_words, width.saturating_sub(2).max(1)) {
             out.write_all(indent.as_bytes())?;
             out.write_all(b"  ")?;
             self.write_runs(out, &line)?;
@@ -538,14 +572,18 @@ impl Renderer {
             return Ok(());
         }
 
+        let mut active = Style::NONE;
         for run in runs {
-            out.write_all(RESET.as_bytes())?;
-            for style in &run.styles {
-                out.write_all(style.as_bytes())?;
+            if run.style != active {
+                if !active.is_empty() {
+                    out.write_all(RESET.as_bytes())?;
+                }
+                run.style.write_ansi(out)?;
+                active = run.style;
             }
             out.write_all(run.text.as_bytes())?;
         }
-        if !runs.is_empty() {
+        if !active.is_empty() {
             out.write_all(RESET.as_bytes())?;
         }
         Ok(())
@@ -569,19 +607,51 @@ impl Renderer {
     }
 
     fn write_styled(&self, out: &mut impl Write, style: &str, text: &str) -> io::Result<()> {
-        if self.color && !style.is_empty() {
-            write!(out, "{style}{text}{RESET}")
-        } else {
-            out.write_all(text.as_bytes())
+        self.with_style(out, style, |out| out.write_all(text.as_bytes()))
+    }
+
+    fn with_style<W: Write>(
+        &self,
+        out: &mut W,
+        style: &str,
+        body: impl FnOnce(&mut W) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let styled = self.color && !style.is_empty();
+        if styled {
+            out.write_all(style.as_bytes())?;
         }
+        body(out)?;
+        if styled {
+            out.write_all(RESET.as_bytes())?;
+        }
+        Ok(())
     }
 }
 
+fn write_spaces(out: &mut impl Write, mut count: usize) -> io::Result<()> {
+    const SPACES: [u8; 64] = [b' '; 64];
+    while count > 0 {
+        let chunk = count.min(SPACES.len());
+        out.write_all(&SPACES[..chunk])?;
+        count -= chunk;
+    }
+    Ok(())
+}
+
+fn write_horizontal_rule(out: &mut impl Write, mut count: usize) -> io::Result<()> {
+    const BAR: &str = "────────────────────────────────────────────────────────────────";
+    const BAR_CHARS: usize = 64;
+    const BAR_BYTES_PER_CHAR: usize = "─".len();
+    while count > 0 {
+        let chunk = count.min(BAR_CHARS);
+        out.write_all(&BAR.as_bytes()[..chunk * BAR_BYTES_PER_CHAR])?;
+        count -= chunk;
+    }
+    Ok(())
+}
+
 fn heading(line: &str) -> Option<&str> {
-    let level = line
-        .chars()
-        .take_while(|&character| character == '#')
-        .count();
+    let level = line.bytes().take_while(|&byte| byte == b'#').count();
     if level == 0 || level > 6 {
         return None;
     }
@@ -638,17 +708,23 @@ fn checkbox(checked: bool) -> &'static str {
 }
 
 fn is_rule(line: &str) -> bool {
-    let compact: String = line
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    let mut characters = compact.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    matches!(first, '-' | '*' | '_')
-        && compact.chars().count() >= 3
-        && characters.all(|c| c == first)
+    let mut marker = None;
+    let mut count = 0usize;
+    for character in line.chars() {
+        if character.is_whitespace() {
+            continue;
+        }
+        if !matches!(character, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(character),
+            Some(expected) if expected != character => return false,
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
 }
 
 fn fence_open(line: &str) -> Option<(char, usize, &str)> {
@@ -656,7 +732,7 @@ fn fence_open(line: &str) -> Option<(char, usize, &str)> {
     if marker != '`' && marker != '~' {
         return None;
     }
-    let count = line.chars().take_while(|&c| c == marker).count();
+    let count = line.bytes().take_while(|&b| b == marker as u8).count();
     if count < 3 {
         return None;
     }
@@ -669,10 +745,11 @@ fn fence_open(line: &str) -> Option<(char, usize, &str)> {
 
 fn fence_close(line: &str, indent: &str, fence: &Fence) -> bool {
     let line = line.trim_end();
-    let count = line.chars().take_while(|&c| c == fence.marker).count();
-    count >= fence.count
-        && count == line.chars().count()
-        && indent.len() <= fence.indent.len().max(3)
+    let count = line
+        .bytes()
+        .take_while(|&b| b == fence.marker as u8)
+        .count();
+    count >= fence.count && count == line.len() && indent.len() <= fence.indent.len().max(3)
 }
 
 pub(crate) fn sanitize(text: &str) -> Cow<'_, str> {
@@ -733,7 +810,7 @@ fn delimiter_alignments(line: &str) -> Option<Vec<Align>> {
         let left = cell.starts_with(':');
         let right = cell.ends_with(':');
         let dashes = cell.trim_start_matches(':').trim_end_matches(':');
-        if dashes.len() < 3 || !dashes.chars().all(|character| character == '-') {
+        if dashes.len() < 3 || !dashes.bytes().all(|byte| byte == b'-') {
             return None;
         }
         alignments.push(match (left, right) {
@@ -803,10 +880,10 @@ fn allocate_widths(natural: &[usize], minima: &[usize], available: usize) -> Opt
 #[derive(Clone)]
 struct Run {
     text: String,
-    styles: Vec<&'static str>,
+    style: Style,
 }
 
-fn inline_runs(text: &str, base: &[&'static str]) -> Vec<Run> {
+fn inline_runs(text: &str, base: Style) -> Vec<Run> {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
 
     let mut inline = Inline::new(base);
@@ -814,27 +891,25 @@ fn inline_runs(text: &str, base: &[&'static str]) -> Vec<Run> {
 
     for event in Parser::new_ext(text, options) {
         match event {
-            Event::Start(Tag::Strong) => inline.push(BOLD),
+            Event::Start(Tag::Strong) => inline.push(Style::BOLD),
             Event::End(TagEnd::Strong) => inline.pop(),
-            Event::Start(Tag::Emphasis) => inline.push(ITALIC),
+            Event::Start(Tag::Emphasis) => inline.push(Style::ITALIC),
             Event::End(TagEnd::Emphasis) => inline.pop(),
-            Event::Start(Tag::Strikethrough) => inline.push(STRIKETHROUGH),
+            Event::Start(Tag::Strikethrough) => inline.push(Style::STRIKETHROUGH),
             Event::End(TagEnd::Strikethrough) => inline.pop(),
             Event::Start(Tag::Link { dest_url, .. }) => {
                 link = Some((dest_url.to_string(), String::new()));
-                inline.push(UNDERLINE);
-                inline.push(BLUE);
+                inline.push(Style::LINK);
             }
             Event::End(TagEnd::Link) => {
-                inline.pop();
                 inline.pop();
                 if let Some((url, label)) = link.take()
                     && label != url
                 {
-                    inline.leaf(DIM, &format!(" <{}>", sanitize(&url)));
+                    inline.leaf(Style::DIM, &format!(" <{}>", sanitize(&url)));
                 }
             }
-            Event::Code(code) => inline.leaf(YELLOW, &sanitize(&code)),
+            Event::Code(code) => inline.leaf(Style::YELLOW, &sanitize(&code)),
             Event::Text(text) => {
                 let text = sanitize(&text);
                 if let Some((_, label)) = &mut link {
@@ -856,41 +931,38 @@ fn inline_runs(text: &str, base: &[&'static str]) -> Vec<Run> {
 }
 
 struct Inline {
-    styles: Vec<&'static str>,
+    base: Style,
+    stack: Vec<Style>,
+    current: Style,
     runs: Vec<Run>,
 }
 
 impl Inline {
-    fn new(base: &[&'static str]) -> Self {
+    fn new(base: Style) -> Self {
         Self {
-            styles: base.to_vec(),
+            base,
+            stack: Vec::new(),
+            current: base,
             runs: Vec::new(),
         }
     }
 
     fn text(&mut self, text: &str) {
-        self.push_fragment(text, &[]);
+        push_fragment(&mut self.runs, text, self.current);
     }
 
-    fn push(&mut self, style: &'static str) {
-        self.styles.push(style);
+    fn push(&mut self, style: Style) {
+        self.stack.push(style);
+        self.current = self.current.with(style);
     }
 
     fn pop(&mut self) {
-        self.styles.pop();
+        self.stack.pop();
+        self.current = self.stack.iter().copied().fold(self.base, Style::with);
     }
 
-    fn leaf(&mut self, style: &'static str, text: &str) {
-        self.push_fragment(text, &[style]);
-    }
-
-    fn push_fragment(&mut self, text: &str, extra: &[&'static str]) {
-        if text.is_empty() {
-            return;
-        }
-        let mut styles = self.styles.clone();
-        styles.extend_from_slice(extra);
-        push_fragment(&mut self.runs, text, &styles);
+    fn leaf(&mut self, style: Style, text: &str) {
+        push_fragment(&mut self.runs, text, self.current.with(style));
     }
 
     fn finish(self) -> Vec<Run> {
@@ -898,25 +970,25 @@ impl Inline {
     }
 }
 
-fn push_fragment(target: &mut Vec<Run>, text: &str, styles: &[&'static str]) {
+fn push_fragment(target: &mut Vec<Run>, text: &str, style: Style) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = target.last_mut()
-        && last.styles.as_slice() == styles
+        && last.style == style
     {
         last.text.push_str(text);
         return;
     }
     target.push(Run {
         text: text.to_string(),
-        styles: styles.to_vec(),
+        style,
     });
 }
 
 fn append_runs(target: &mut Vec<Run>, runs: &[Run]) {
     for run in runs {
-        push_fragment(target, &run.text, &run.styles);
+        push_fragment(target, &run.text, run.style);
     }
 }
 
@@ -924,14 +996,21 @@ fn words(runs: &[Run]) -> Vec<Vec<Run>> {
     let mut words = Vec::new();
     let mut current = Vec::new();
     for run in runs {
-        for character in run.text.chars() {
+        let mut start = None;
+        for (index, character) in run.text.char_indices() {
             if character.is_whitespace() {
+                if let Some(word_start) = start.take() {
+                    push_fragment(&mut current, &run.text[word_start..index], run.style);
+                }
                 if !current.is_empty() {
                     words.push(std::mem::take(&mut current));
                 }
-            } else {
-                push_char(&mut current, character, &run.styles);
+            } else if start.is_none() {
+                start = Some(index);
             }
+        }
+        if let Some(word_start) = start {
+            push_fragment(&mut current, &run.text[word_start..], run.style);
         }
     }
     if !current.is_empty() {
@@ -940,57 +1019,46 @@ fn words(runs: &[Run]) -> Vec<Vec<Run>> {
     words
 }
 
-fn push_char(target: &mut Vec<Run>, character: char, styles: &[&'static str]) {
+fn push_char(target: &mut Vec<Run>, character: char, style: Style) {
     if let Some(last) = target.last_mut()
-        && last.styles.as_slice() == styles
+        && last.style == style
     {
         last.text.push(character);
         return;
     }
     target.push(Run {
         text: character.to_string(),
-        styles: styles.to_vec(),
+        style,
     });
 }
 
-fn wrap_runs(runs: &[Run], width: usize) -> Vec<Vec<Run>> {
+fn wrap_words(words: &[Vec<Run>], width: usize) -> Vec<Vec<Run>> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut line = Vec::new();
     let mut line_width = 0;
 
-    for word in words(runs) {
-        let word_width = runs_width(&word);
-        if line.is_empty() {
-            if word_width <= width {
-                line = word;
-                line_width = word_width;
-            } else {
-                let mut chunks = split_word(&word, width);
-                if let Some(last) = chunks.pop() {
-                    lines.extend(chunks);
-                    line_width = runs_width(&last);
-                    line = last;
-                }
-            }
-        } else if line_width + 1 + word_width <= width {
-            push_fragment(&mut line, " ", &[]);
-            line_width += 1;
-            append_runs(&mut line, &word);
-            line_width += word_width;
-        } else {
+    for word in words {
+        let word_width = runs_width(word);
+        if !line.is_empty() && line_width + 1 + word_width <= width {
+            push_fragment(&mut line, " ", Style::NONE);
+            append_runs(&mut line, word);
+            line_width += 1 + word_width;
+            continue;
+        }
+        if !line.is_empty() {
             lines.push(std::mem::take(&mut line));
             line_width = 0;
-            if word_width <= width {
-                line = word;
-                line_width = word_width;
-            } else {
-                let mut chunks = split_word(&word, width);
-                if let Some(last) = chunks.pop() {
-                    lines.extend(chunks);
-                    line_width = runs_width(&last);
-                    line = last;
-                }
+        }
+        if word_width <= width {
+            line = word.clone();
+            line_width = word_width;
+        } else {
+            let mut chunks = split_word(word, width);
+            if let Some(last) = chunks.pop() {
+                lines.extend(chunks);
+                line_width = runs_width(&last);
+                line = last;
             }
         }
     }
@@ -1016,7 +1084,7 @@ fn split_word(word: &[Run], width: usize) -> Vec<Vec<Run>> {
                 chunks.push(std::mem::take(&mut chunk));
                 chunk_width = 0;
             }
-            push_char(&mut chunk, character, &run.styles);
+            push_char(&mut chunk, character, run.style);
             chunk_width += glyph_width;
         }
     }
@@ -1090,14 +1158,24 @@ mod tests {
     fn streams_complete_lines_only() {
         let mut renderer = Renderer::new(true, false);
         let mut out = Vec::new();
-        assert!(!renderer.will_emit("hel"));
         renderer.write("hel", &mut out).unwrap();
         assert!(out.is_empty());
-        assert!(renderer.will_emit("lo\n"));
         renderer.write("lo\nworld", &mut out).unwrap();
         assert_eq!(String::from_utf8(out.clone()).unwrap(), "hello\n");
         renderer.finish(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "hello\nworld\n");
+    }
+
+    #[test]
+    fn renders_multi_line_chunks_and_crlf() {
+        let mut renderer = Renderer::new(true, false);
+        let mut out = Vec::new();
+        renderer.write("a\r\nb\nc", &mut out).unwrap();
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "a\nb\n");
+        renderer.write("d\ne\n", &mut out).unwrap();
+        assert_eq!(String::from_utf8(out.clone()).unwrap(), "a\nb\ncd\ne\n");
+        renderer.finish(&mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "a\nb\ncd\ne\n");
     }
 
     #[test]

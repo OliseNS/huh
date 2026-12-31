@@ -5,6 +5,10 @@ const STDIN_LIMIT_BYTES: usize = 256 * 1024;
 const STDIN_READ_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 const SECRET_LIMIT_BYTES: u64 = 4096;
 
+pub(crate) fn is_interactive_tty() -> bool {
+    io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
 pub(crate) fn non_empty(value: &str) -> Option<&str> {
     let value = value.trim();
     (!value.is_empty()).then_some(value)
@@ -14,6 +18,33 @@ pub(crate) fn env_value(name: &str) -> Option<String> {
     env::var(name)
         .ok()
         .and_then(|value| non_empty(&value).map(str::to_owned))
+}
+
+pub(crate) fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let needle_bytes = needle.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+pub(crate) fn starts_with_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack
+            .as_bytes()
+            .get(..needle.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    haystack.to_lowercase().starts_with(&needle.to_lowercase())
 }
 
 pub(crate) fn read_prompt_stdin() -> Result<String, String> {
@@ -103,5 +134,18 @@ mod tests {
         let (text, truncated) = tail_lossy(b"small", 16);
         assert!(!truncated);
         assert_eq!(text, "small");
+    }
+
+    #[test]
+    fn matches_ascii_and_unicode_case_insensitively() {
+        assert!(contains_ignore_case("OpenAI: gpt-oss-120b", "GPT-OSS"));
+        assert!(contains_ignore_case("anything", ""));
+        assert!(!contains_ignore_case("short", "longer-needle"));
+        assert!(contains_ignore_case("Café Latte", "café"));
+
+        assert!(starts_with_ignore_case("Main.rs", "ma"));
+        assert!(starts_with_ignore_case("anything", ""));
+        assert!(!starts_with_ignore_case("a", "ab"));
+        assert!(starts_with_ignore_case("Über.txt", "üb"));
     }
 }

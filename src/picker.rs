@@ -1,4 +1,5 @@
-use std::io::{self, IsTerminal};
+use std::cmp::Ordering;
+use std::fmt;
 use std::path::PathBuf;
 
 use inquire::autocompletion::{Autocomplete, Replacement};
@@ -6,6 +7,7 @@ use inquire::{CustomUserError, InquireError, Select, Text};
 
 use crate::cli::FileSpec;
 use crate::models::ModelInfo;
+use crate::util::{is_interactive_tty, starts_with_ignore_case};
 
 const MAX_SUGGESTIONS: usize = 20;
 const PAGE_SIZE: usize = 10;
@@ -20,19 +22,23 @@ pub(crate) fn resolve_files(specs: &[FileSpec]) -> Result<Vec<PathBuf>, String> 
         .collect()
 }
 
+struct ModelOption<'a>(&'a ModelInfo);
+
+impl fmt::Display for ModelOption<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt_label(f)
+    }
+}
+
 pub(crate) fn pick_model(models: &[ModelInfo], message: &str) -> Result<String, String> {
     require_terminal("pass a model name explicitly instead")?;
-    let labels: Vec<String> = models.iter().map(ModelInfo::label).collect();
-    let chosen = Select::new(message, labels)
+    let options: Vec<ModelOption<'_>> = models.iter().map(ModelOption).collect();
+    let chosen = Select::new(message, options)
         .with_page_size(15)
         .with_help_message("Type to filter · Enter selects · Esc cancels")
         .prompt()
         .map_err(prompt_error)?;
-    models
-        .iter()
-        .find(|model| model.label() == chosen)
-        .map(|model| model.id.clone())
-        .ok_or_else(|| "picked model was not in the list".to_string())
+    Ok(chosen.0.id.clone())
 }
 
 pub(crate) fn ask_freetext_question() -> Result<String, String> {
@@ -121,7 +127,7 @@ fn resolve_path(answer: &str) -> Option<PathBuf> {
 }
 
 fn require_terminal(hint: &str) -> Result<(), String> {
-    if io::stdin().is_terminal() && io::stderr().is_terminal() {
+    if is_interactive_tty() {
         Ok(())
     } else {
         Err(format!("interactive prompts need a terminal; {hint}"))
@@ -157,20 +163,23 @@ impl Autocomplete for FileCompleter {
     }
 }
 
+fn cmp_suggestion(left: &(bool, String), right: &(bool, String)) -> Ordering {
+    right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1))
+}
+
 fn suggestions(input: &str) -> Vec<String> {
     let (dir, prefix, needle) = split(input);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let needle = needle.to_lowercase();
     let show_hidden = needle.starts_with('.');
 
     let mut matches: Vec<(bool, String)> = entries
         .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.to_lowercase().starts_with(&needle) || (name.starts_with('.') && !show_hidden)
-            {
+            let os_name = entry.file_name();
+            let name = os_name.to_string_lossy();
+            if (name.starts_with('.') && !show_hidden) || !starts_with_ignore_case(&name, needle) {
                 return None;
             }
             let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
@@ -179,8 +188,11 @@ fn suggestions(input: &str) -> Vec<String> {
         })
         .collect();
 
-    matches.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    matches.truncate(MAX_SUGGESTIONS);
+    if matches.len() > MAX_SUGGESTIONS {
+        matches.select_nth_unstable_by(MAX_SUGGESTIONS, cmp_suggestion);
+        matches.truncate(MAX_SUGGESTIONS);
+    }
+    matches.sort_by(cmp_suggestion);
     matches.into_iter().map(|(_, path)| path).collect()
 }
 

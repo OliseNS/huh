@@ -71,26 +71,20 @@ impl Options {
             } else {
                 match arg.as_str() {
                     "--" => literal = true,
-                    "-m" | "--model" => match args.get(index + 1) {
-                        Some(value) if !value.starts_with('-') => {
-                            if value.is_empty() {
-                                return Err(format!("{arg} value cannot be empty"));
-                            }
-                            options.model = Some(ModelSpec::Name(value.clone()));
-                            index += 1;
-                        }
-                        _ => options.model = Some(ModelSpec::Pick),
-                    },
-                    "-f" | "--file" => match args.get(index + 1) {
-                        Some(value) if !value.starts_with('-') => {
-                            if value.is_empty() {
-                                return Err(format!("{arg} value cannot be empty"));
-                            }
-                            options.files.push(FileSpec::Path(PathBuf::from(value)));
-                            index += 1;
-                        }
-                        _ => options.files.push(FileSpec::Pick),
-                    },
+                    "-m" | "--model" => {
+                        options.model = Some(match take_optional_value(args, &mut index, arg)? {
+                            Some(value) => ModelSpec::Name(value.to_string()),
+                            None => ModelSpec::Pick,
+                        });
+                    }
+                    "-f" | "--file" => {
+                        options
+                            .files
+                            .push(match take_optional_value(args, &mut index, arg)? {
+                                Some(value) => FileSpec::Path(PathBuf::from(value)),
+                                None => FileSpec::Pick,
+                            });
+                    }
                     "-s" | "--search" => options.search = Some(SearchMode::On),
                     "-ns" | "--no-search" => options.search = Some(SearchMode::Off),
                     "-c" | "--continue" => options.continue_session = true,
@@ -109,6 +103,23 @@ impl Options {
         }
 
         Ok(options)
+    }
+}
+
+fn take_optional_value<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<Option<&'a str>, String> {
+    match args.get(*index + 1) {
+        Some(value) if !value.starts_with('-') => {
+            if value.is_empty() {
+                return Err(format!("{flag} value cannot be empty"));
+            }
+            *index += 1;
+            Ok(Some(value.as_str()))
+        }
+        _ => Ok(None),
     }
 }
 

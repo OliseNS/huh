@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -6,21 +8,21 @@ use crate::storage::{backup_invalid, load_or_backup, save_json, xdg_path};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Message {
-    pub(crate) role: String,
+    pub(crate) role: Cow<'static, str>,
     pub(crate) content: String,
 }
 
 impl Message {
     pub(crate) fn user(content: impl Into<String>) -> Self {
         Self {
-            role: "user".to_string(),
+            role: Cow::Borrowed("user"),
             content: content.into(),
         }
     }
 
     pub(crate) fn assistant(content: impl Into<String>) -> Self {
         Self {
-            role: "assistant".to_string(),
+            role: Cow::Borrowed("assistant"),
             content: content.into(),
         }
     }
@@ -34,22 +36,25 @@ pub(crate) fn trim_history(messages: &mut Vec<Message>) {
         messages.len().is_multiple_of(2),
         "history must contain complete request/answer pairs"
     );
-    let mut chars: usize = messages
+    let counts: Vec<usize> = messages
         .iter()
         .map(|message| message.content.chars().count())
-        .sum();
+        .collect();
+    let mut chars: usize = counts.iter().sum();
 
-    while (messages.len() > MAX_HISTORY_MESSAGES || chars > MAX_HISTORY_CHARS) && messages.len() > 4
+    let mut drop_end = 2;
+    while (messages.len() - (drop_end - 2) > MAX_HISTORY_MESSAGES || chars > MAX_HISTORY_CHARS)
+        && messages.len() - (drop_end - 2) > 4
     {
-        for message in messages.drain(2..4) {
-            chars -= message.content.chars().count();
-        }
+        chars -= counts[drop_end] + counts[drop_end + 1];
+        drop_end += 2;
+    }
+    if drop_end > 2 {
+        messages.drain(2..drop_end);
     }
 
-    while chars > MAX_HISTORY_CHARS && messages.len() > 2 {
-        for message in messages.drain(..2) {
-            chars -= message.content.chars().count();
-        }
+    if chars > MAX_HISTORY_CHARS && messages.len() > 2 {
+        messages.drain(..2);
     }
 }
 
@@ -93,12 +98,11 @@ pub(crate) fn save_session(messages: &[Message]) -> Result<(), String> {
 
 pub(crate) fn clear_session() -> Result<bool, String> {
     let path = state_path()?;
-    if !path.exists() {
-        return Ok(false);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("failed to remove {}: {error}", path.display())),
     }
-    std::fs::remove_file(&path)
-        .map_err(|error| format!("failed to remove {}: {error}", path.display()))?;
-    Ok(true)
 }
 
 #[cfg(test)]

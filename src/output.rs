@@ -1,6 +1,5 @@
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -11,58 +10,65 @@ const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 
 pub(crate) struct Spinner {
-    stop: Arc<AtomicBool>,
+    signal: Option<Arc<(Mutex<bool>, Condvar)>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Spinner {
     pub(crate) fn start() -> Self {
-        let mut spinner = Self::inactive();
         if !io::stderr().is_terminal() {
-            return spinner;
+            return Self::inactive();
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_signal = Arc::clone(&signal);
         let color = color_allowed();
         let handle = thread::spawn(move || {
-            let mut frame = 0;
-            while !thread_stop.load(Ordering::Relaxed) {
+            let (lock, condvar) = &*thread_signal;
+            let mut frame = 0usize;
+            let mut stopped = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            while !*stopped {
                 let glyph = SPINNER_FRAMES[frame % SPINNER_FRAMES.len()];
-                let mut stderr = io::stderr().lock();
-                let _ = if color {
-                    write!(stderr, "\r{DIM}{glyph}{RESET} thinking…")
-                } else {
-                    write!(stderr, "\r{glyph} thinking…")
-                };
-                let _ = stderr.flush();
-                drop(stderr);
+                {
+                    let mut stderr = io::stderr().lock();
+                    let _ = if color {
+                        write!(stderr, "\r{DIM}{glyph}{RESET} thinking…")
+                    } else {
+                        write!(stderr, "\r{glyph} thinking…")
+                    };
+                    let _ = stderr.flush();
+                }
                 frame += 1;
-                thread::sleep(SPINNER_INTERVAL);
+                let (guard, _) = condvar
+                    .wait_timeout(stopped, SPINNER_INTERVAL)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                stopped = guard;
             }
         });
 
-        spinner.stop = stop;
-        spinner.handle = Some(handle);
-        spinner
+        Self {
+            signal: Some(signal),
+            handle: Some(handle),
+        }
     }
 
     fn inactive() -> Self {
         Self {
-            stop: Arc::new(AtomicBool::new(false)),
+            signal: None,
             handle: None,
         }
-    }
-
-    fn is_active(&self) -> bool {
-        self.handle.is_some()
     }
 
     fn stop(&mut self) {
         let Some(handle) = self.handle.take() else {
             return;
         };
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(signal) = self.signal.take() {
+            let (lock, condvar) = &*signal;
+            let mut stopped = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            *stopped = true;
+            condvar.notify_one();
+        }
         let _ = handle.join();
         let mut stderr = io::stderr().lock();
         let _ = write!(stderr, "\r\x1b[K");
@@ -73,6 +79,24 @@ impl Spinner {
 impl Drop for Spinner {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+struct SpinnerGuardWriter<'a, W> {
+    spinner: &'a mut Spinner,
+    out: &'a mut W,
+}
+
+impl<W: Write> Write for SpinnerGuardWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !buf.is_empty() {
+            self.spinner.stop();
+        }
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -109,8 +133,7 @@ fn stream_response(
     renderer: Renderer,
     out: &mut impl Write,
 ) -> Result<String, String> {
-    let mut state = StreamState::new(renderer);
-    state.spinner = spinner;
+    let mut state = StreamState::new(renderer, spinner);
     let mut reader = BufReader::new(response.into_body().into_reader());
     let mut line = Vec::new();
     let mut failure = None;
@@ -120,7 +143,8 @@ fn stream_response(
         match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
             Ok(_) => {
-                if let Err(error) = state.handle_line(&String::from_utf8_lossy(&line), out) {
+                let decoded = String::from_utf8_lossy(&line);
+                if let Err(error) = state.handle_line(&decoded, out) {
                     failure = Some(error);
                     break;
                 }
@@ -156,10 +180,10 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(renderer: Renderer) -> Self {
+    fn new(renderer: Renderer, spinner: Spinner) -> Self {
         Self {
             renderer,
-            spinner: Spinner::inactive(),
+            spinner,
             fallback_chars: 0,
             usage_tokens: None,
             answer: String::new(),
@@ -201,12 +225,13 @@ impl StreamState {
 
                 if let Some(text) = content {
                     self.fallback_chars += text.chars().count() as u64;
-                    if self.spinner.is_active() && self.renderer.will_emit(&text) {
-                        self.spinner.stop();
-                    }
                     self.answer.push_str(&text);
+                    let mut guarded = SpinnerGuardWriter {
+                        spinner: &mut self.spinner,
+                        out,
+                    };
                     self.renderer
-                        .write(&text, out)
+                        .write(&text, &mut guarded)
                         .map_err(|error| format!("failed to write output: {error}"))?;
                 }
                 Ok(())
@@ -236,8 +261,7 @@ impl StreamState {
             return;
         };
 
-        let color = color_allowed();
-        if color {
+        if color_allowed() {
             eprintln!("{GREEN}{message}{RESET}");
         } else {
             eprintln!("{message}");
@@ -265,7 +289,7 @@ mod tests {
 
     #[test]
     fn parses_stream_events() {
-        let mut state = StreamState::new(Renderer::plain());
+        let mut state = StreamState::new(Renderer::plain(), Spinner::inactive());
         let mut out = Vec::new();
         state
             .handle_line(
@@ -289,7 +313,7 @@ mod tests {
 
     #[test]
     fn surfaces_stream_errors() {
-        let mut state = StreamState::new(Renderer::plain());
+        let mut state = StreamState::new(Renderer::plain(), Spinner::inactive());
         let mut out = Vec::new();
         let error = state
             .handle_line(r#"data: {"error":{"message":"nope"}}"#, &mut out)
@@ -355,5 +379,39 @@ mod tests {
         .unwrap();
         assert_eq!(answer, "hello world");
         assert_eq!(String::from_utf8(out).unwrap(), "hello world\n");
+    }
+
+    #[test]
+    fn spinner_stops_immediately_without_waiting_full_interval() {
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread_signal = Arc::clone(&signal);
+        let handle = thread::spawn(move || {
+            let (lock, condvar) = &*thread_signal;
+            let mut stopped = lock.lock().unwrap();
+            while !*stopped {
+                let (guard, _) = condvar
+                    .wait_timeout(stopped, Duration::from_secs(5))
+                    .unwrap();
+                stopped = guard;
+            }
+        });
+        let mut spinner = Spinner {
+            signal: Some(signal),
+            handle: Some(handle),
+        };
+        let started = Instant::now();
+        let mut out = Vec::new();
+        {
+            let mut guarded = SpinnerGuardWriter {
+                spinner: &mut spinner,
+                out: &mut out,
+            };
+            guarded.write_all(b"").unwrap();
+            assert!(guarded.spinner.handle.is_some());
+            guarded.write_all(b"hi").unwrap();
+            assert!(guarded.spinner.handle.is_none());
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(out, b"hi");
     }
 }

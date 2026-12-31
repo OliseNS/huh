@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -60,8 +60,6 @@ pub(crate) fn save_json<T: Serialize + ?Sized>(
         set_private_dir(dir)?;
     }
 
-    let contents = serde_json::to_string_pretty(value)
-        .map_err(|error| format!("failed to serialize {label}: {error}"))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -71,7 +69,7 @@ pub(crate) fn save_json<T: Serialize + ?Sized>(
         .unwrap_or_default()
         .as_nanos();
     let temp = path.with_file_name(format!("{file_name}.{}.{nanos}.tmp", std::process::id()));
-    if let Err(error) = write_private(&temp, contents.as_bytes()) {
+    if let Err(error) = write_private_json(&temp, value, label) {
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
@@ -112,7 +110,11 @@ fn set_private_dir(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_private_json<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+    label: &str,
+) -> Result<(), String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
 
@@ -122,7 +124,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         options.mode(0o600);
     }
 
-    let mut file = options
+    let file = options
         .open(path)
         .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
 
@@ -133,8 +135,15 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|error| format!("failed to set permissions on {}: {error}", path.display()))?;
     }
 
-    file.write_all(bytes)
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, value)
+        .map_err(|error| format!("failed to serialize {label}: {error}"))?;
+    writer
+        .flush()
         .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
-    file.sync_all()
+    writer
+        .into_inner()
+        .map_err(|error| format!("failed to write {}: {}", path.display(), error.error()))?
+        .sync_all()
         .map_err(|error| format!("failed to write {}: {error}", path.display()))
 }

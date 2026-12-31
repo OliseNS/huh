@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-const LATEST_RELEASE: &str = "https://github.com/OliseNS/huh/releases/latest/download";
 const REPO_URL: &str = "https://github.com/OliseNS/huh";
+const LATEST_RELEASE: &str = "https://github.com/OliseNS/huh/releases/latest/download";
+const DOWNLOAD_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn run() -> Result<(), String> {
     let target = target_triple()
@@ -59,39 +60,29 @@ pub(crate) fn run() -> Result<(), String> {
 }
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
-    let agent = crate::api::agent();
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|error| format!("failed to download {url}: {error}"))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "failed to download {url}: HTTP {}",
-            response.status()
-        ));
-    }
-    response
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|error| format!("failed to download {url}: {error}"))
+    crate::api::get_bytes(
+        url,
+        None,
+        DOWNLOAD_LIMIT_BYTES,
+        &format!("failed to download {url}"),
+    )
 }
 
 fn print_release_notes(previous_version: &str, tag: &str) {
     let notes = fetch_changelog_section(tag).unwrap_or_else(|_| {
-        format!(
-            "Full Changelog: https://github.com/OliseNS/huh/compare/v{}...{}",
-            previous_version, tag
-        )
+        format!("Full Changelog: {REPO_URL}/compare/v{previous_version}...{tag}")
     });
     println!("\nWhat's new in {tag}:\n{notes}");
 }
 
 fn fetch_changelog_section(tag: &str) -> Result<String, String> {
     let url = format!("https://raw.githubusercontent.com/OliseNS/huh/{tag}/CHANGELOG.md");
-    let bytes = download(&url)?;
-    let text = String::from_utf8(bytes).map_err(|_| "changelog is not valid UTF-8".to_string())?;
+    let text = crate::api::get_text(
+        &url,
+        None,
+        1024 * 1024,
+        &format!("failed to download {url}"),
+    )?;
     extract_changelog_section(&text, tag).ok_or_else(|| format!("no changelog section for {tag}"))
 }
 
@@ -103,25 +94,19 @@ fn extract_changelog_section(text: &str, tag: &str) -> Option<String> {
         .find("\n## [")
         .map(|index| index + 1)
         .unwrap_or(section.len());
-    let body = section[..end]
-        .lines()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let body = body.trim();
+    let first_newline = section[..end].find('\n')?;
+    let body = section[first_newline + 1..end].trim();
     (!body.is_empty()).then(|| body.to_string())
 }
 
 fn latest_tag() -> Result<String, String> {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
+    let url = format!("{REPO_URL}/releases/latest");
+    let response = crate::api::agent()
+        .head(&url)
+        .config()
         .max_redirects(0)
         .timeout_recv_response(Some(Duration::from_secs(30)))
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
-    let url = format!("{REPO_URL}/releases/latest");
-    let response = agent
-        .head(&url)
+        .build()
         .call()
         .map_err(|error| format!("failed to determine the latest version: {error}"))?;
     if !response.status().is_redirection() {
@@ -182,14 +167,15 @@ fn install_archive(
     replace(&built, current)
 }
 
+fn path_utf8<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("{label} is not valid UTF-8"))
+}
+
 #[cfg(windows)]
 fn extract(archive: &Path, work: &Path) -> Result<(), String> {
-    let archive = archive
-        .to_str()
-        .ok_or_else(|| "archive path is not valid UTF-8".to_string())?;
-    let work = work
-        .to_str()
-        .ok_or_else(|| "extraction path is not valid UTF-8".to_string())?;
+    let archive = path_utf8(archive, "archive path")?;
+    let work = path_utf8(work, "extraction path")?;
     let tar = Command::new("tar")
         .args(["-xf", archive, "-C", work])
         .status();
@@ -213,12 +199,8 @@ fn extract(archive: &Path, work: &Path) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn extract(archive: &Path, work: &Path) -> Result<(), String> {
-    let archive = archive
-        .to_str()
-        .ok_or_else(|| "archive path is not valid UTF-8".to_string())?;
-    let work = work
-        .to_str()
-        .ok_or_else(|| "extraction path is not valid UTF-8".to_string())?;
+    let archive = path_utf8(archive, "archive path")?;
+    let work = path_utf8(work, "extraction path")?;
     let status = Command::new("tar")
         .args(["-xzf", archive, "-C", work])
         .status()

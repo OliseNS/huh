@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,13 +40,15 @@ pub(crate) struct Config {
 impl Config {
     pub(crate) fn load() -> Result<Self, String> {
         let path = config_path()?;
-        Ok(load_or_backup(&path, "config")?.unwrap_or_default())
+        Self::load_from(&path)
     }
 
-    fn save(&self) -> Result<PathBuf, String> {
-        let path = config_path()?;
-        save_json(&path, self, "config")?;
-        Ok(path)
+    fn load_from(path: &Path) -> Result<Self, String> {
+        Ok(load_or_backup(path, "config")?.unwrap_or_default())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        save_json(path, self, "config")
     }
 
     pub(crate) fn api_key(&self) -> Option<&str> {
@@ -91,11 +93,15 @@ pub(crate) fn env_search() -> Option<SearchMode> {
 }
 
 pub(crate) fn parse_search_mode(value: &str) -> Option<SearchMode> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "auto" => Some(SearchMode::Auto),
-        "on" => Some(SearchMode::On),
-        "off" => Some(SearchMode::Off),
-        _ => None,
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        Some(SearchMode::Auto)
+    } else if trimmed.eq_ignore_ascii_case("on") {
+        Some(SearchMode::On)
+    } else if trimmed.eq_ignore_ascii_case("off") {
+        Some(SearchMode::Off)
+    } else {
+        None
     }
 }
 
@@ -111,9 +117,11 @@ pub(crate) fn set_default_model(model: &str) -> Result<PathBuf, String> {
 }
 
 fn update_config(update: impl FnOnce(&mut Config)) -> Result<PathBuf, String> {
-    let mut config = Config::load()?;
+    let path = config_path()?;
+    let mut config = Config::load_from(&path)?;
     update(&mut config);
-    config.save()
+    config.save_to(&path)?;
+    Ok(path)
 }
 
 pub(crate) fn login() -> Result<(), String> {
@@ -130,9 +138,10 @@ pub(crate) fn login() -> Result<(), String> {
 }
 
 pub(crate) fn logout() -> Result<(), String> {
-    let mut config = Config::load()?;
+    let path = config_path()?;
+    let mut config = Config::load_from(&path)?;
     if config.api_key.take().is_some() {
-        config.save()?;
+        config.save_to(&path)?;
         println!("Removed saved API key");
     } else {
         println!("No saved API key");
@@ -142,7 +151,7 @@ pub(crate) fn logout() -> Result<(), String> {
 
 pub(crate) fn show_config(base_url: &str) -> Result<(), String> {
     let path = config_path()?;
-    let config = Config::load()?;
+    let config = Config::load_from(&path)?;
     let api_key = if env_api_key().is_some() {
         "set (OPENROUTER_API_KEY environment variable)"
     } else if config.api_key().is_some() {
