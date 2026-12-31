@@ -174,7 +174,18 @@ impl StreamState {
                 self.done = true;
                 Ok(())
             }
-            StreamUpdate::Error(message) => Err(format!("stream error: {message}")),
+            StreamUpdate::Error(message) => {
+                if self.answer.is_empty() {
+                    Err(format!("stream error: {message}"))
+                } else {
+                    // Providers can send a trailing error after the answer
+                    // content (for example when a forced server-tool loop
+                    // fails on a second call). The answer already streamed
+                    // is usable, so keep it like an EOF-truncated stream.
+                    eprintln!("warning: stream error after answer content: {message}");
+                    Ok(())
+                }
+            }
             StreamUpdate::Delta {
                 content,
                 reasoning,
@@ -284,6 +295,25 @@ mod tests {
             .handle_line(r#"data: {"error":{"message":"nope"}}"#, &mut out)
             .unwrap_err();
         assert_eq!(error, "stream error: nope");
+    }
+
+    #[test]
+    fn keeps_answer_when_stream_errors_after_content() {
+        let payload = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n",
+            "data: {\"choices\":[],\"error\":{\"message\":\"late failure\"}}\n",
+            "data: [DONE]"
+        );
+        let mut out = Vec::new();
+        let answer = stream_response(
+            response(payload),
+            Spinner::inactive(),
+            Instant::now(),
+            Renderer::plain(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(answer, "hello");
     }
 
     #[test]
