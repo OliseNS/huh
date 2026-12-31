@@ -225,6 +225,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+Before tagging a release, document its changes in `CHANGELOG.md` under the new version heading. `huh -u` prints that section after updating, so it is what users see as the changes in their update.
+
 ## Uninstall
 
 ```sh

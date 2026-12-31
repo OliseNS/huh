@@ -54,6 +54,7 @@ pub(crate) fn run() -> Result<(), String> {
         current_version,
         tag
     );
+    print_release_notes(current_version, &tag);
     Ok(())
 }
 
@@ -75,6 +76,40 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .limit(64 * 1024 * 1024)
         .read_to_vec()
         .map_err(|error| format!("failed to download {url}: {error}"))
+}
+
+fn print_release_notes(previous_version: &str, tag: &str) {
+    let notes = fetch_changelog_section(tag).unwrap_or_else(|_| {
+        format!(
+            "Full Changelog: https://github.com/OliseNS/huh/compare/v{}...{}",
+            previous_version, tag
+        )
+    });
+    println!("\nWhat's new in {tag}:\n{notes}");
+}
+
+fn fetch_changelog_section(tag: &str) -> Result<String, String> {
+    let url = format!("https://raw.githubusercontent.com/OliseNS/huh/{tag}/CHANGELOG.md");
+    let bytes = download(&url)?;
+    let text = String::from_utf8(bytes).map_err(|_| "changelog is not valid UTF-8".to_string())?;
+    extract_changelog_section(&text, tag).ok_or_else(|| format!("no changelog section for {tag}"))
+}
+
+fn extract_changelog_section(text: &str, tag: &str) -> Option<String> {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    let start = text.find(&format!("## [{version}]"))?;
+    let section = &text[start..];
+    let end = section[1..]
+        .find("\n## [")
+        .map(|index| index + 1)
+        .unwrap_or(section.len());
+    let body = section[..end]
+        .lines()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = body.trim();
+    (!body.is_empty()).then(|| body.to_string())
 }
 
 fn latest_tag() -> Result<String, String> {
@@ -380,5 +415,19 @@ mod tests {
         assert_eq!(compare_versions("0.2.0", "v0.2.1"), Some(Ordering::Less));
         assert_eq!(compare_versions("0.1.9", "v0.2.0"), Some(Ordering::Less));
         assert_eq!(compare_versions("0.2", "v0.2.1"), None);
+    }
+
+    #[test]
+    fn extracts_the_matching_changelog_section() {
+        let text = "# Changelog\n\n## [1.2.1] - 2026-12-31\n\n### Added\n\n- New thing.\n\n## [1.2.0] - 2026-12-31\n\n### Added\n\n- Older thing.\n";
+        assert_eq!(
+            extract_changelog_section(text, "v1.2.1").as_deref(),
+            Some("### Added\n\n- New thing.")
+        );
+        assert_eq!(
+            extract_changelog_section(text, "1.2.0").as_deref(),
+            Some("### Added\n\n- Older thing.")
+        );
+        assert_eq!(extract_changelog_section(text, "v9.9.9"), None);
     }
 }
